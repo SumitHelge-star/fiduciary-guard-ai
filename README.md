@@ -2,51 +2,67 @@
 
 **Autonomous Multi-Agent Wealth Advisory & Governed Portfolio Rebalancer** built with Python, LangGraph, Pydantic v2, SciPy (`SLSQP`), ChromaDB, FastAPI, WebSockets, SQLite, and React/Tailwind CSS.
 
-## Key Capabilities
-- **Proactive Drift & Macro News Sentinel**: Detects IPS allocation drift, policy violations (e.g., prohibited Crypto exposure), and high-severity macro headlines impacting held positions.
-- **Deterministic SciPy Portfolio Rebalancer & Smart TLH**: Optimizes target weights strictly within IPS constraints (`max_equity`, `min_cash`, `Crypto = 0%`) and harvests tax losses with a **30-day IRS Wash-Sale Guard** and proxy ETF substitution (`QQQ -> VGT`, `AGG -> BND`).
-- **Two-Layer Compliance Gate**:
-  - **Layer 1**: Deterministic hard suitability guardrails (Equity cap, Cash buffer, banned assets, PEP Enhanced Due Diligence block).
-  - **Layer 2**: Adversarial Red-Team Critic backed by **ChromaDB RAG** (`compliance_rules.md`) with a LangGraph self-correction loop (up to 3 retries).
-- **Historical Crash Stress Tester & Interactive What-If Simulator**: Quantifies drawdown reduction across `2008_GFC`, `2020_COVID`, and `2022_INFLATION`, plus live cash withdrawal and ticker-swap recalculation.
-- **Human-in-the-Loop (HITL) Governance & Bilingual Narrator**: Pauses via LangGraph `interrupt_before=["finalize_execution"]` until an advisor clicks **Approve** or **Reject**, then generates a technical Advisor Dossier and empathetic English & Hindi client briefs while recording every step in an append-only SQLite `AuditLedger`.
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    START([Start / WS Trigger]) --> Sentinel["Sentinel Agent<br/>(Drift & Macro News)"]
+    Sentinel --> Profiler["Profiler Agent<br/>(Strict Pydantic LLM Boundary)"]
+    Profiler --> Optimizer["SciPy SLSQP Optimizer<br/>(+ Bidirectional TLH & Whole-Share Rounding)"]
+    Optimizer --> Critic["Layer-1 Guardrails + Layer-2 RAG Critic<br/>(rules.yaml + ChromaDB)"]
+    Critic -->|Fixable violation & retries < 3| Optimizer
+    Critic -->|Failed after 3 retries| Escalation["Human Escalation<br/>(Fail Closed -> END)"]
+    Critic -->|Pass or PEP Gate| Stress["Crash Stress Tester<br/>(2008 / 2020 / 2022 + Proxy Flags)"]
+    Stress --> HITL{{"HITL Pause<br/>(SqliteSaver interrupt_before)"}}
+    HITL -->|Authenticated Advisor APPROVED / REJECTED| Finalize["Finalize Execution + Bilingual Narrator<br/>(SHA-256 Hash-Chained AuditLedger)"]
+    Finalize --> END([End])
+```
+
+## Enforced Deterministic vs. LLM Boundary
+All financial math, trade sizing, and hard compliance decisions are **exclusively deterministic** (see `backend/config/deterministic_policy.py` and `backend/config/rules.yaml`):
+- **Deterministic-only:** `trade_sizes`, `portfolio_weights`, `tax_loss_harvesting`, `wash_sale_enforcement` (US 30-day bidirectional vs. India/SEBI), `hard_compliance_blocks`, `stress_test_drawdowns`, and `audit_hash_chain`.
+- **LLM-permitted (strictly schema-validated):** `ips_text_parsing` (validated with `ConfigDict(extra="forbid")` and retry on error) and `client_narrative_briefs` (English / Hindi summaries).
 
 ---
 
 ## Quickstart
 
-### 1. Backend Setup & Run
-From the `fiduciary-guard-ai/` directory:
+### 1. Environment Configuration
+Copy `.env.example` to `.env` (optional for dev/mock mode):
+```bash
+cp .env.example .env
+```
+In non-test environments, `LLM_MODE` must be explicitly configured (`LLM_MODE=mock` for offline deterministic mode, or `LLM_MODE=gemini` with `GEMINI_API_KEY`).
 
+### 2. Backend Setup & Run
 ```bash
 pip install -r requirements.txt
-uvicorn backend.main:app --reload
+LLM_MODE=mock uvicorn backend.main:app --reload
 ```
+- Swagger API Docs: `http://localhost:8000/docs`
+- Health endpoint (exposes active `llm_mode`): `http://localhost:8000/health`
 
-The FastAPI server starts on `http://localhost:8000` (with WebSocket endpoint at `ws://localhost:8000/ws/sessions/{client_id}`).
-Optional: set `GEMINI_API_KEY` in your environment to enable Gemini narrative enrichment; otherwise the system runs deterministically in offline mock mode.
-
-### 2. Frontend Setup & Run
-In a separate terminal:
-
+### 3. Frontend Setup & Run
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
+Open `http://localhost:5173`. In mock mode, the dashboard displays a banner confirming deterministic offline execution.
 
-Open `http://localhost:5173` in your browser. To point the frontend to a custom backend URL, set `VITE_API_URL` (defaults to `http://localhost:8000`).
-
-### 3. Run Automated Tests
-From the `fiduciary-guard-ai/` directory:
-
+### 4. Verification Commands
 ```bash
 pytest -v
+ruff check backend tests
+mypy backend
+cd frontend && npm run build
 ```
 
-Build the frontend production bundle:
+---
 
-```bash
-cd frontend
-npm run build
-```
+## Known Limitations
+- **Simulated Market Data & Execution:** Uses deterministic mock market snapshots (`mock_market.json`) rather than live brokerage order routing.
+- **Historical Stress Scenarios:** Crisis shocks are parametric asset-class models; assets without historical series for a crisis (e.g., Crypto in `2008_GFC` or custom asset classes) are flagged as `proxy/unknown` and evaluated via documented equity/tech proxies.
+- **SQLite Persistence:** Suitable for single-node or multi-worker local deployments (WAL + `busy_timeout`), whereas high-concurrency multi-host deployments should migrate `AuditLedger` and `SessionStore` to PostgreSQL.
