@@ -9,10 +9,16 @@ from typing import Any
 import numpy as np
 from scipy.optimize import minimize
 
+from backend.config.settings import get_compliance_rules
 from backend.engine.tax_harvesting import find_tlh_opportunities
 from backend.models.schemas import ClientProfile, Holding, ProposedTrade
 
 ASSET_CLASSES = ("Equity", "Bond", "Cash", "Gold", "Crypto")
+
+
+class OptimizationError(RuntimeError):
+    """Raised when portfolio optimization fails or constraints are infeasible."""
+
 
 _DEFAULT_TICKER_METADATA: dict[str, dict[str, Any]] = {
     "VTI": {"asset_class": "Equity", "sector": "Broad Market", "expense_ratio": 0.0003},
@@ -67,7 +73,6 @@ def _resolve_ticker_meta(
     if ticker in _DEFAULT_TICKER_METADATA:
         return dict(_DEFAULT_TICKER_METADATA[ticker])
 
-    # Inherit metadata from the source ticker if this ticker is a TLH proxy ETF.
     for src_ticker, dst_ticker in proxy_etfs.items():
         if dst_ticker == ticker:
             for lot in holdings:
@@ -80,19 +85,71 @@ def _resolve_ticker_meta(
     return {"asset_class": "Bond", "sector": "Fixed Income", "expense_ratio": 0.001}
 
 
+def _verify_weights_feasible(
+    weights: np.ndarray,
+    tickers: list[str],
+    ticker_meta: dict[str, dict[str, Any]],
+    max_equity: float,
+    min_cash: float,
+    min_equity: float,
+    max_sector_weight: float | None,
+    tol: float = 1e-4,
+) -> tuple[bool, str]:
+    """Verify solved weight vector satisfies every constraint within tolerance."""
+    if np.any(np.isnan(weights)) or np.any(np.isinf(weights)):
+        return False, "Optimization produced NaN or Inf weights."
+    if abs(float(np.sum(weights)) - 1.0) > 1e-3:
+        return False, f"Weights do not sum to 1.0 (sum={float(np.sum(weights)):.4f})."
+    if np.any(weights < -tol):
+        return False, "Negative asset weights are not permitted."
+
+    eq_w = sum(
+        float(weights[i])
+        for i, t in enumerate(tickers)
+        if ticker_meta[t]["asset_class"] == "Equity"
+    )
+    cash_w = sum(
+        float(weights[i])
+        for i, t in enumerate(tickers)
+        if ticker_meta[t]["asset_class"] == "Cash"
+    )
+    if eq_w > max_equity + tol:
+        return False, f"Equity weight {eq_w:.4f} exceeds max_equity {max_equity:.4f}."
+    if eq_w < min_equity - tol:
+        return False, f"Equity weight {eq_w:.4f} below min_equity {min_equity:.4f}."
+    if cash_w < min_cash - tol:
+        return False, f"Cash weight {cash_w:.4f} below min_cash {min_cash:.4f}."
+
+    if max_sector_weight is not None:
+        eq_sectors: dict[str, float] = defaultdict(float)
+        for i, t in enumerate(tickers):
+            if ticker_meta[t]["asset_class"] == "Equity":
+                eq_sectors[ticker_meta[t]["sector"]] += float(weights[i])
+        for sector, s_w in eq_sectors.items():
+            if s_w > max_sector_weight + tol:
+                return (
+                    False,
+                    f"Equity sector '{sector}' weight {s_w:.4f} exceeds max_sector_weight {max_sector_weight:.4f}.",
+                )
+    return True, ""
+
+
 def _solve_target_weights(
     tickers: list[str],
     ticker_meta: dict[str, dict[str, Any]],
     anchor_weights: np.ndarray,
+    current_ticker_weights: np.ndarray,
     lower_bounds: np.ndarray,
     max_equity: float,
     min_cash: float,
+    min_equity: float,
     max_sector_weight: float | None,
+    tx_cost_bps: float,
 ) -> np.ndarray:
-    """Solve constrained quadratic weight optimization using SciPy SLSQP."""
+    """Solve constrained quadratic + transaction-cost optimization via SciPy SLSQP."""
     n = len(tickers)
     if n == 0:
-        return np.array([])
+        raise OptimizationError("No investable candidate tickers available for optimization.")
 
     equity_mask = np.array(
         [1.0 if ticker_meta[t]["asset_class"] == "Equity" else 0.0 for t in tickers]
@@ -101,14 +158,44 @@ def _solve_target_weights(
         [1.0 if ticker_meta[t]["asset_class"] == "Cash" else 0.0 for t in tickers]
     )
     expense_ratios = np.array([float(ticker_meta[t]["expense_ratio"]) for t in tickers])
+    tx_cost_rate = tx_cost_bps / 10000.0
+
+    # Pre-check fundamental constraint feasibility before invoking SLSQP.
+    if min_cash < -1e-9 or min_cash > 1.0 + 1e-9:
+        raise OptimizationError(f"Infeasible min_cash constraint: {min_cash}.")
+    if max_equity < -1e-9 or max_equity > 1.0 + 1e-9:
+        raise OptimizationError(f"Infeasible max_equity constraint: {max_equity}.")
+    if min_equity > max_equity + 1e-9:
+        raise OptimizationError(
+            f"Conflicting constraints: min_equity ({min_equity:.2%}) > max_equity ({max_equity:.2%})."
+        )
+    if min_equity + min_cash > 1.0 + 1e-6:
+        raise OptimizationError(
+            f"Conflicting constraints: min_equity ({min_equity:.2%}) + min_cash ({min_cash:.2%}) > 100%."
+        )
+    if min_cash > 1e-6 and float(np.sum(cash_mask)) == 0.0:
+        raise OptimizationError(
+            "Infeasible constraints: min_cash > 0 requested but no Cash instrument is permitted."
+        )
+    if min_equity > 1e-6 and float(np.sum(equity_mask)) == 0.0:
+        raise OptimizationError(
+            "Infeasible constraints: min_equity > 0 requested but no Equity instrument is permitted."
+        )
 
     def objective(w: np.ndarray) -> float:
         tracking_diff = w - anchor_weights
-        return float(np.sum(tracking_diff ** 2) + 0.05 * np.dot(w, expense_ratios))
+        # Smooth L1 approximation for turnover transaction cost (bps).
+        smooth_turnover = float(np.sum(np.sqrt((w - current_ticker_weights) ** 2 + 1e-8)))
+        return float(
+            np.sum(tracking_diff ** 2)
+            + 0.05 * np.dot(w, expense_ratios)
+            + tx_cost_rate * smooth_turnover
+        )
 
     constraints: list[dict[str, Any]] = [
         {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
         {"type": "ineq", "fun": lambda w: float(max_equity - np.dot(w, equity_mask))},
+        {"type": "ineq", "fun": lambda w: float(np.dot(w, equity_mask) - min_equity)},
         {"type": "ineq", "fun": lambda w: float(np.dot(w, cash_mask) - min_cash)},
     ]
 
@@ -122,9 +209,7 @@ def _solve_target_weights(
                 sectors[sector] = np.zeros(n)
             sectors[sector][idx] = 1.0
 
-        # Only enforce sector caps that are mathematically feasible given min_cash / equity caps.
-        for sector_name, mask in sectors.items():
-            # Apply strictly to equity/risk sectors, or any sector when total non-cash can diversify.
+        for mask in sectors.values():
             if len(sectors) > 1 or any(
                 ticker_meta[tickers[i]]["asset_class"] == "Equity"
                 for i in range(n)
@@ -155,20 +240,68 @@ def _solve_target_weights(
 
     if result.success:
         weights = np.clip(result.x, 0.0, 1.0)
-        return weights / np.sum(weights)
+        if np.sum(weights) > 0:
+            weights = weights / np.sum(weights)
+            ok, reason = _verify_weights_feasible(
+                weights,
+                tickers,
+                ticker_meta,
+                max_equity,
+                min_cash,
+                min_equity,
+                max_sector_weight,
+            )
+            if ok:
+                return weights
 
-    # Fallback: retry without non-equity sector caps if a single-bond-sector portfolio made it tight.
-    base_constraints = constraints[:3]
+    # Retry once dropping non-equity sector caps if only a single bond sector exists.
+    equity_sector_constraints = constraints[:4]
+    if max_sector_weight is not None:
+        eq_sectors: dict[str, np.ndarray] = {}
+        for idx, ticker in enumerate(tickers):
+            if ticker_meta[ticker]["asset_class"] == "Equity":
+                sector = ticker_meta[ticker]["sector"]
+                if sector not in eq_sectors:
+                    eq_sectors[sector] = np.zeros(n)
+                eq_sectors[sector][idx] = 1.0
+        for mask in eq_sectors.values():
+            equity_sector_constraints.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda w, m=mask: float(max_sector_weight - np.dot(w, m)),
+                }
+            )
+
     fallback = minimize(
         objective,
         x0=x0,
         method="SLSQP",
         bounds=bounds,
-        constraints=base_constraints,
+        constraints=equity_sector_constraints,
         options={"ftol": 1e-10, "maxiter": 500},
     )
-    weights = np.clip(fallback.x if fallback.success else x0, 0.0, 1.0)
-    return weights / np.sum(weights)
+    if not fallback.success:
+        raise OptimizationError(
+            f"SLSQP optimization failed ({fallback.message}); no compliant rebalance available."
+        )
+
+    weights = np.clip(fallback.x, 0.0, 1.0)
+    if np.sum(weights) <= 0:
+        raise OptimizationError("SLSQP optimization returned zero total weight.")
+    weights = weights / np.sum(weights)
+
+    ok, reason = _verify_weights_feasible(
+        weights,
+        tickers,
+        ticker_meta,
+        max_equity,
+        min_cash,
+        min_equity,
+        max_sector_weight,
+    )
+    if not ok:
+        raise OptimizationError(f"Solved portfolio is infeasible: {reason}")
+    return weights
 
 
 def optimize_portfolio(
@@ -176,18 +309,8 @@ def optimize_portfolio(
     market_snapshot: dict[str, Any],
     extra_constraints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically rebalance a client portfolio with TLH and hard constraints.
-
-    Args:
-        client: Client profile containing risk limits and current holdings.
-        market_snapshot: Market prices, proxy ETF mappings, and macro headlines.
-        extra_constraints: Optional extra constraints such as ``blocked_tickers``,
-            ``max_sector_weight``, ``max_equity``, or ``min_cash``.
-
-    Returns:
-        Dictionary with ``proposed_trades``, ``current_weights``, ``post_trade_weights``,
-        ``tlh_opportunities``, ``tax_impact_summary``, and ``total_portfolio_value``.
-    """
+    """Deterministically rebalance a client portfolio with TLH, whole-share rounding, and hard constraints."""
+    rules = get_compliance_rules()
     prices: dict[str, float] = market_snapshot.get("prices", {})
     proxy_etfs: dict[str, str] = market_snapshot.get("proxy_etfs", {})
     extra = extra_constraints or {}
@@ -206,8 +329,10 @@ def optimize_portfolio(
                 "harvested_losses": 0.0,
                 "net_tax_impact": 0.0,
                 "estimated_tax_saved": 0.0,
+                "estimated_tx_cost": 0.0,
             },
             "total_portfolio_value": 0.0,
+            "optimization_status": "empty_portfolio",
         }
 
     max_equity = min(
@@ -218,18 +343,23 @@ def optimize_portfolio(
         client.risk_profile.min_cash,
         float(extra.get("min_cash", client.risk_profile.min_cash)),
     )
+    min_equity = float(extra.get("min_equity", 0.0))
     blocked_tickers: set[str] = set(extra.get("blocked_tickers", []))
     max_sector_weight = (
         float(extra["max_sector_weight"]) if "max_sector_weight" in extra else None
     )
+    min_trade_usd = float(extra.get("min_trade_usd", rules.tax_harvesting.min_trade_usd))
+    tx_cost_bps = float(extra.get("tx_cost_bps", rules.tax_harvesting.tx_cost_bps))
 
     tlh_opportunities = find_tlh_opportunities(
         holdings=client.current_holdings,
         market_snapshot=market_snapshot,
         tax_bracket=client.risk_profile.tax_bracket,
+        linked_accounts=client.linked_accounts,
+        jurisdiction=client.jurisdiction,
+        pending_purchases=client.pending_purchases,
     )
 
-    # Track lots eligible for TLH swap (excluding Crypto, which is liquidated outright).
     tlh_sell_qty_by_ticker: dict[str, float] = defaultdict(float)
     tlh_proxy_by_ticker: dict[str, str] = {}
     wash_sale_blocked_tickers: set[str] = set()
@@ -246,21 +376,34 @@ def optimize_portfolio(
             tlh_sell_qty_by_ticker[ticker] += float(opp["qty"])
             tlh_proxy_by_ticker[ticker] = proxy
 
-    # If portfolio already satisfies all constraints and has no TLH swaps or blocked/crypto assets,
-    # return zero turnover to avoid pointless micro-trades.
+    # Early exit if already compliant with zero TLH swaps or blocked/crypto holdings.
     has_crypto = current_weights.get("Crypto", 0.0) > 1e-6
     has_blocked = any(lot.ticker in blocked_tickers for lot in client.current_holdings)
-    equity_ok = current_weights.get("Equity", 0.0) <= max_equity + 1e-6
+    equity_ok = (
+        min_equity - 1e-6
+        <= current_weights.get("Equity", 0.0)
+        <= max_equity + 1e-6
+    )
     cash_ok = current_weights.get("Cash", 0.0) >= min_cash - 1e-6
     sector_ok = True
     if max_sector_weight is not None and total_value > 0.0:
         sector_totals: dict[str, float] = defaultdict(float)
         for lot in client.current_holdings:
-            if lot.asset_class != "Cash":
+            if lot.asset_class == "Equity":
                 sector_totals[lot.sector] += lot.qty * float(prices[lot.ticker])
-        sector_ok = all((val / total_value) <= max_sector_weight + 1e-6 for val in sector_totals.values())
+        sector_ok = all(
+            (val / total_value) <= max_sector_weight + 1e-6
+            for val in sector_totals.values()
+        )
 
-    if not has_crypto and not has_blocked and not tlh_sell_qty_by_ticker and equity_ok and cash_ok and sector_ok:
+    if (
+        not has_crypto
+        and not has_blocked
+        and not tlh_sell_qty_by_ticker
+        and equity_ok
+        and cash_ok
+        and sector_ok
+    ):
         return {
             "proposed_trades": [],
             "current_weights": current_weights,
@@ -271,18 +414,18 @@ def optimize_portfolio(
                 "harvested_losses": 0.0,
                 "net_tax_impact": 0.0,
                 "estimated_tax_saved": 0.0,
+                "estimated_tx_cost": 0.0,
             },
             "total_portfolio_value": total_value,
+            "optimization_status": "compliant_no_trades",
         }
 
-    # Aggregate current quantities and values per ticker.
     qty_by_ticker: dict[str, float] = defaultdict(float)
     lots_by_ticker: dict[str, list[Holding]] = defaultdict(list)
     for lot in client.current_holdings:
         qty_by_ticker[lot.ticker] += lot.qty
         lots_by_ticker[lot.ticker].append(lot)
 
-    # Identify mandatory liquidations (Crypto and blocked tickers) + TLH sells.
     forced_sell_qty: dict[str, float] = defaultdict(float)
     forced_sell_reason: dict[str, str] = {}
 
@@ -306,14 +449,12 @@ def optimize_portfolio(
                 f"Tax-loss harvest {ticker} and rotate into proxy ETF {proxy}"
             )
 
-    # Compute post-forced-sell virtual values as starting point for SciPy optimization.
     virtual_values: dict[str, float] = defaultdict(float)
     for ticker, qty in qty_by_ticker.items():
         remaining_qty = max(0.0, qty - forced_sell_qty.get(ticker, 0.0))
         if remaining_qty > 1e-8:
             virtual_values[ticker] += remaining_qty * float(prices[ticker])
 
-    # Shift TLH proceeds into proxy ETFs in the anchor portfolio.
     for ticker, sell_q in tlh_sell_qty_by_ticker.items():
         if ticker in blocked_tickers:
             continue
@@ -323,12 +464,10 @@ def optimize_portfolio(
         proxy = tlh_proxy_by_ticker[ticker]
         virtual_values[proxy] += sell_q * float(prices[ticker])
 
-    # Build candidate ticker universe for optimization.
     candidate_set: set[str] = set(virtual_values.keys())
     for fallback_ticker in ("CASH", "BND", "AGG", "TIP", "VTI"):
         if fallback_ticker in prices and fallback_ticker not in blocked_tickers:
             candidate_set.add(fallback_ticker)
-    # Remove any ticker that was completely forced-sold (unless it's CASH).
     for ticker, sell_q in forced_sell_qty.items():
         if abs(sell_q - qty_by_ticker[ticker]) < 1e-8 and ticker in candidate_set:
             if ticker != "CASH":
@@ -340,7 +479,9 @@ def optimize_portfolio(
         for t in candidates
     }
 
-    # Build anchor weight vector reflecting virtual_values, scaled to satisfy equity/cash targets.
+    current_ticker_weights = np.array(
+        [(qty_by_ticker.get(t, 0.0) * float(prices[t])) / total_value for t in candidates]
+    )
     anchor = np.array([virtual_values.get(t, 0.0) / total_value for t in candidates])
     equity_idx = [i for i, t in enumerate(candidates) if ticker_meta[t]["asset_class"] == "Equity"]
     bond_idx = [i for i, t in enumerate(candidates) if ticker_meta[t]["asset_class"] == "Bond"]
@@ -351,7 +492,6 @@ def optimize_portfolio(
         excess_eq = cur_eq - max_equity
         anchor[equity_idx] *= max_equity / cur_eq
         if bond_idx:
-            # Prefer already-held bond tickers or BND/AGG evenly
             held_bond = [i for i in bond_idx if anchor[i] > 0]
             dest = held_bond if held_bond else [bond_idx[0]]
             for i in dest:
@@ -366,7 +506,6 @@ def optimize_portfolio(
     if np.sum(anchor) > 0:
         anchor = anchor / np.sum(anchor)
 
-    # Protect wash-sale-blocked tickers from unnecessary selling when equity cap is already met.
     lower_bounds = np.zeros(len(candidates))
     for i, t in enumerate(candidates):
         if t in wash_sale_blocked_tickers and cur_eq <= max_equity:
@@ -377,17 +516,20 @@ def optimize_portfolio(
         tickers=candidates,
         ticker_meta=ticker_meta,
         anchor_weights=anchor,
+        current_ticker_weights=current_ticker_weights,
         lower_bounds=lower_bounds,
         max_equity=max_equity,
         min_cash=min_cash,
+        min_equity=min_equity,
         max_sector_weight=max_sector_weight,
+        tx_cost_bps=tx_cost_bps,
     )
     target_val_by_ticker = {
         candidates[i]: float(target_weights_arr[i]) * total_value
         for i in range(len(candidates))
     }
 
-    # Generate exact SELL trades first (forced liquidations/TLH + optimizer trims).
+    # Generate SELL trades with whole-share rounding for securities (exact liquidation for forced).
     proposed_trades: list[ProposedTrade] = []
     post_qty = dict(qty_by_ticker)
     sell_proceeds = 0.0
@@ -400,7 +542,7 @@ def optimize_portfolio(
         meta = _resolve_ticker_meta(ticker, client.current_holdings, proxy_etfs)
 
         if ticker in forced_sell_qty and abs(forced_sell_qty[ticker] - held_q) < 1e-8:
-            sell_q = round(held_q, 4)
+            sell_q = round(held_q, 6)
             proposed_trades.append(
                 ProposedTrade(
                     ticker=ticker,
@@ -418,17 +560,20 @@ def optimize_portfolio(
         current_v = held_q * price
         delta_v = target_v - current_v
 
-        if delta_v < -25.0 or (ticker in forced_sell_qty and forced_sell_qty[ticker] > 0.0):
-            # Ensure forced TLH portion is at least sold, or trim down to target_v.
+        if delta_v < -min_trade_usd or (
+            ticker in forced_sell_qty and forced_sell_qty[ticker] > 0.0
+        ):
             min_trim_q = forced_sell_qty.get(ticker, 0.0)
             desired_trim_q = max(min_trim_q, abs(delta_v) / price if delta_v < 0 else 0.0)
-            # Round up slightly for Equity trims so post-trade equity stays strictly <= max_equity.
-            if meta["asset_class"] == "Equity":
-                sell_q = min(held_q, math.ceil(desired_trim_q * 10000) / 10000)
+            if meta["asset_class"] == "Cash":
+                sell_q = min(held_q, round(desired_trim_q, 2))
+            elif meta["asset_class"] == "Equity":
+                # Ceil to whole shares so post-rounding equity strictly respects max_equity.
+                sell_q = min(held_q, float(math.ceil(desired_trim_q)))
             else:
-                sell_q = min(held_q, round(desired_trim_q, 4))
+                sell_q = min(held_q, float(round(desired_trim_q)))
 
-            if sell_q > 0.0:
+            if sell_q > 0.0 and (sell_q * price >= min_trade_usd or ticker in forced_sell_qty):
                 reason = forced_sell_reason.get(
                     ticker,
                     f"Rebalance overweight {meta['asset_class']} ({ticker}) to satisfy IPS constraints",
@@ -445,13 +590,13 @@ def optimize_portfolio(
                 post_qty[ticker] = max(0.0, held_q - sell_q)
                 sell_proceeds += sell_q * price
 
-    # Allocate sell proceeds across BUY candidates proportional to positive target deficits.
+    # Allocate sell proceeds across BUY candidates using whole-share rounding for securities.
     buy_deficits: dict[str, float] = {}
     for ticker in candidates:
         price = float(prices[ticker])
         post_sell_v = post_qty.get(ticker, 0.0) * price
         deficit = target_val_by_ticker.get(ticker, 0.0) - post_sell_v
-        if deficit > 25.0:
+        if deficit > min_trade_usd:
             buy_deficits[ticker] = deficit
 
     total_deficit = sum(buy_deficits.values())
@@ -463,8 +608,8 @@ def optimize_portfolio(
             price = float(prices[ticker])
             alloc = sell_proceeds * (buy_deficits[ticker] / total_deficit)
             alloc = min(alloc, remaining_cash_to_deploy)
-            buy_q = math.floor((alloc / price) * 10000) / 10000
-            if buy_q * price >= 25.0:
+            buy_q = float(math.floor(alloc / price))
+            if buy_q >= 1.0 and buy_q * price >= min_trade_usd:
                 meta = ticker_meta[ticker]
                 is_proxy = ticker in tlh_proxy_by_ticker.values()
                 reason = (
@@ -484,7 +629,6 @@ def optimize_portfolio(
                 post_qty[ticker] = post_qty.get(ticker, 0.0) + buy_q
                 remaining_cash_to_deploy -= buy_q * price
 
-    # Route any remaining proceeds (or explicit Cash deficit) into CASH so portfolio stays balanced.
     if remaining_cash_to_deploy >= 1.0 and "CASH" in prices:
         cash_price = float(prices["CASH"])
         buy_cash_q = round(remaining_cash_to_deploy / cash_price, 2)
@@ -500,7 +644,7 @@ def optimize_portfolio(
             )
             post_qty["CASH"] = post_qty.get("CASH", 0.0) + buy_cash_q
 
-    # Build exact post-trade holdings & compute post_trade_weights.
+    # Build post-trade holdings and re-verify IPS constraints after rounding.
     post_holdings: list[Holding] = []
     for ticker, qty in post_qty.items():
         if qty <= 1e-8:
@@ -518,11 +662,33 @@ def optimize_portfolio(
             )
         )
 
-    post_trade_weights, _ = _compute_asset_class_weights(post_holdings, prices)
+    post_trade_weights, post_total_val = _compute_asset_class_weights(post_holdings, prices)
+    if post_trade_weights.get("Equity", 0.0) > max_equity + 1e-4:
+        raise OptimizationError(
+            f"Post-rounding Equity ({post_trade_weights['Equity']:.2%}) exceeds max_equity ({max_equity:.2%})."
+        )
+    if post_trade_weights.get("Cash", 0.0) < min_cash - 1e-4:
+        raise OptimizationError(
+            f"Post-rounding Cash ({post_trade_weights['Cash']:.2%}) falls below min_cash ({min_cash:.2%})."
+        )
+    if post_trade_weights.get("Crypto", 0.0) > 1e-4:
+        raise OptimizationError("Post-rounding portfolio retains prohibited Crypto allocation.")
+    if max_sector_weight is not None and post_total_val > 0.0:
+        eq_sec: dict[str, float] = defaultdict(float)
+        for h in post_holdings:
+            if h.asset_class == "Equity":
+                eq_sec[h.sector] += h.qty * float(prices[h.ticker])
+        for sec, sec_v in eq_sec.items():
+            if (sec_v / post_total_val) > max_sector_weight + 1e-3:
+                raise OptimizationError(
+                    f"Post-rounding Equity sector '{sec}' ({sec_v / post_total_val:.2%}) exceeds {max_sector_weight:.2%}."
+                )
 
-    # Compute tax impact summary from SELL trades matched against client tax lots.
     realized_gains = 0.0
     harvested_losses = 0.0
+    total_notional = sum(t.qty * t.estimated_price for t in proposed_trades if t.ticker != "CASH")
+    estimated_tx_cost = round(total_notional * (tx_cost_bps / 10000.0), 2)
+
     mutable_lots: dict[str, list[tuple[float, float]]] = {
         t: [(lot.qty, lot.avg_cost) for lot in lots]
         for t, lots in lots_by_ticker.items()
@@ -533,7 +699,6 @@ def optimize_portfolio(
             continue
         qty_to_match = trade.qty
         ticker_lots = mutable_lots.get(trade.ticker, [])
-        # If TLH-triggered, match losing lots first; otherwise FIFO.
         if trade.ticker in tlh_sell_qty_by_ticker:
             ticker_lots.sort(key=lambda item: item[1], reverse=True)
 
@@ -568,6 +733,8 @@ def optimize_portfolio(
             "harvested_losses": harvested_losses,
             "net_tax_impact": net_tax_impact,
             "estimated_tax_saved": estimated_tax_saved,
+            "estimated_tx_cost": estimated_tx_cost,
         },
         "total_portfolio_value": total_value,
+        "optimization_status": "rebalanced",
     }
