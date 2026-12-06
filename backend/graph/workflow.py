@@ -13,9 +13,14 @@ from backend.agents.narrator import generate_advisor_dossier, generate_client_br
 from backend.agents.profiler import run_profiler_node
 from backend.agents.sentinel import run_sentinel_node
 from backend.agents.simulator import run_crash_stress_test
+from backend.config.settings import get_compliance_rules
 from backend.data.loader import load_client, load_market_snapshot
 from backend.db.audit_ledger import AuditLedger
-from backend.engine.optimizer import _compute_asset_class_weights, optimize_portfolio
+from backend.engine.optimizer import (
+    OptimizationError,
+    _compute_asset_class_weights,
+    optimize_portfolio,
+)
 from backend.models.schemas import (
     AuditEntry,
     ClientProfile,
@@ -27,7 +32,7 @@ from backend.models.schemas import (
 )
 from backend.rag.compliance_rag import ComplianceRAG
 
-MAX_CRITIC_RETRIES = 3
+MAX_CRITIC_RETRIES = get_compliance_rules().workflow.max_critic_retries
 
 
 def _log_to_ledger(
@@ -99,13 +104,54 @@ def _create_shared_nodes(
         market_snapshot = state.get("market_snapshot") or load_market_snapshot()
         extra_constraints = dict(state.get("extra_constraints") or {})
 
-        opt_result = optimize_portfolio(
-            client=client_profile,
-            market_snapshot=market_snapshot,
-            extra_constraints=extra_constraints or None,
-        )
-
         audit_log = list(state.get("audit_log") or [])
+        try:
+            opt_result = optimize_portfolio(
+                client=client_profile,
+                market_snapshot=market_snapshot,
+                extra_constraints=extra_constraints or None,
+            )
+        except OptimizationError as exc:
+            current_weights, _ = _compute_asset_class_weights(
+                client_profile.current_holdings,
+                market_snapshot.get("prices", {}),
+            )
+            entry = AuditEntry(
+                client_id=client_id,
+                node_name="optimizer",
+                action="NO_COMPLIANT_REBALANCE",
+                payload={
+                    "retry_count": retry_count,
+                    "extra_constraints": extra_constraints,
+                    "error": str(exc),
+                },
+                status="FAIL",
+            )
+            audit_log.append(entry)
+            _log_to_ledger(
+                ledger=ledger,
+                client_id=entry.client_id,
+                node_name=entry.node_name,
+                action=entry.action,
+                payload=entry.payload,
+                status=entry.status,
+            )
+            return {
+                "retry_count": retry_count,
+                "optimization_status": "no_compliant_rebalance",
+                "current_weights": current_weights,
+                "post_trade_weights": current_weights,
+                "proposed_trades": [],
+                "tlh_opportunities": [],
+                "tax_impact_summary": {
+                    "realized_gains": 0.0,
+                    "harvested_losses": 0.0,
+                    "net_tax_impact": 0.0,
+                    "estimated_tax_saved": 0.0,
+                },
+                "audit_log": audit_log,
+            }
+
         entry = AuditEntry(
             client_id=client_id,
             node_name="optimizer",
@@ -131,6 +177,7 @@ def _create_shared_nodes(
 
         return {
             "retry_count": retry_count,
+            "optimization_status": opt_result.get("optimization_status", "rebalanced"),
             "current_weights": opt_result["current_weights"],
             "tlh_opportunities": opt_result["tlh_opportunities"],
             "proposed_trades": opt_result["proposed_trades"],
@@ -152,6 +199,50 @@ def _create_shared_nodes(
         )
         return updates
 
+    def human_escalation_node(state: WealthState) -> dict[str, Any]:
+        client_id = state.get("client_id", "UNKNOWN")
+        retry_count = int(state.get("retry_count", 0))
+        verdict = state.get("compliance_verdict")
+        if isinstance(verdict, ComplianceVerdict):
+            reasons = list(verdict.hard_violations) + list(verdict.critic_warnings)
+        elif isinstance(verdict, dict):
+            reasons = list(verdict.get("hard_violations", [])) + list(verdict.get("critic_warnings", []))
+        else:
+            reasons = []
+
+        dossier = (
+            f"ESCALATED TO COMPLIANCE OFFICER ({client_id}): Fail-closed after "
+            f"{retry_count} critic retries. Execution blocked; never routed to finalize_execution. "
+            f"Reasons: {'; '.join(reasons) or 'Unresolved compliance failure.'}"
+        )
+        audit_log = list(state.get("audit_log") or [])
+        entry = AuditEntry(
+            client_id=client_id,
+            node_name="human_escalation",
+            action="HUMAN_ESCALATION_REQUIRED",
+            payload={
+                "retry_count": retry_count,
+                "reasons": reasons,
+            },
+            status="ESCALATED",
+        )
+        audit_log.append(entry)
+        _log_to_ledger(
+            ledger=ledger,
+            client_id=entry.client_id,
+            node_name=entry.node_name,
+            action=entry.action,
+            payload=entry.payload,
+            status=entry.status,
+        )
+        return {
+            "advisor_approval": "ESCALATED",
+            "advisor_dossier": dossier,
+            "client_brief_en": "",
+            "client_brief_hi": "",
+            "audit_log": audit_log,
+        }
+
     def route_after_critic(state: WealthState) -> str:
         verdict = state.get("compliance_verdict")
         if verdict is None:
@@ -171,11 +262,16 @@ def _create_shared_nodes(
             "PEP Enhanced Due Diligence" in msg for msg in hard_violations
         )
 
-        if (not passed or critic_warnings) and retry_count < MAX_CRITIC_RETRIES and not is_unverified_pep:
-            return "optimizer"
+        if is_unverified_pep:
+            return pass_target
+
+        if not passed or critic_warnings:
+            if retry_count < MAX_CRITIC_RETRIES:
+                return "optimizer"
+            return "human_escalation"
         return pass_target
 
-    return profiler_node, optimizer_node, compliance_critic_node, route_after_critic
+    return profiler_node, optimizer_node, compliance_critic_node, human_escalation_node, route_after_critic
 
 
 def _build_initial_state(
@@ -206,7 +302,7 @@ def build_wealth_graph(
     retriever = rag or ComplianceRAG()
     client_llm = llm_client or LLMClient()
 
-    profiler_node, optimizer_node, compliance_critic_node, route_after_critic = (
+    profiler_node, optimizer_node, compliance_critic_node, human_escalation_node, route_after_critic = (
         _create_shared_nodes(ledger, retriever, client_llm, pass_target=END)
     )
 
@@ -214,6 +310,7 @@ def build_wealth_graph(
     graph.add_node("profiler", profiler_node)
     graph.add_node("optimizer", optimizer_node)
     graph.add_node("compliance_critic", compliance_critic_node)
+    graph.add_node("human_escalation", human_escalation_node)
 
     graph.add_edge(START, "profiler")
     graph.add_edge("profiler", "optimizer")
@@ -223,9 +320,11 @@ def build_wealth_graph(
         route_after_critic,
         {
             "optimizer": "optimizer",
+            "human_escalation": "human_escalation",
             END: END,
         },
     )
+    graph.add_edge("human_escalation", END)
 
     return graph.compile()
 
@@ -256,7 +355,7 @@ def build_hitl_wealth_graph(
     client_llm = llm_client or LLMClient()
     saver = checkpointer or MemorySaver()
 
-    profiler_node, optimizer_node, compliance_critic_node, route_after_critic = (
+    profiler_node, optimizer_node, compliance_critic_node, human_escalation_node, route_after_critic = (
         _create_shared_nodes(ledger, retriever, client_llm, pass_target="stress_tester")
     )
 
@@ -379,6 +478,7 @@ def build_hitl_wealth_graph(
     graph.add_node("profiler", profiler_node)
     graph.add_node("optimizer", optimizer_node)
     graph.add_node("compliance_critic", compliance_critic_node)
+    graph.add_node("human_escalation", human_escalation_node)
     graph.add_node("stress_tester", stress_tester_node)
     graph.add_node("finalize_execution", finalize_execution_node)
 
@@ -391,9 +491,11 @@ def build_hitl_wealth_graph(
         route_after_critic,
         {
             "optimizer": "optimizer",
+            "human_escalation": "human_escalation",
             "stress_tester": "stress_tester",
         },
     )
+    graph.add_edge("human_escalation", END)
     graph.add_edge("stress_tester", "finalize_execution")
     graph.add_edge("finalize_execution", END)
 
