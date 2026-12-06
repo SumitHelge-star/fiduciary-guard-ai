@@ -5,11 +5,13 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Any, Literal, TypedDict
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class KYCProfile(BaseModel):
     """Know-Your-Customer and Enhanced Due Diligence (EDD) metadata."""
+
+    model_config = ConfigDict(extra="forbid")
 
     kyc_risk_tier: Literal["Low", "Medium", "High"]
     is_pep: bool
@@ -18,6 +20,8 @@ class KYCProfile(BaseModel):
 
 class RiskProfile(BaseModel):
     """Client investment risk tolerance, constraints, and tax profile."""
+
+    model_config = ConfigDict(extra="forbid")
 
     score: int = Field(..., ge=1, le=10, description="Risk tolerance score from 1 to 10.")
     category: Literal["Conservative", "Moderate", "Aggressive"]
@@ -29,6 +33,8 @@ class RiskProfile(BaseModel):
 
 class Holding(BaseModel):
     """Individual tax-lot holding inside a client portfolio."""
+
+    model_config = ConfigDict(extra="forbid")
 
     ticker: str = Field(..., min_length=1)
     asset_class: Literal["Equity", "Bond", "Cash", "Gold", "Crypto"]
@@ -51,6 +57,8 @@ class Holding(BaseModel):
 class ProposedTrade(BaseModel):
     """A candidate buy or sell trade generated during portfolio rebalancing."""
 
+    model_config = ConfigDict(extra="forbid")
+
     ticker: str = Field(..., min_length=1)
     action: Literal["BUY", "SELL"]
     qty: float = Field(..., gt=0.0)
@@ -61,6 +69,8 @@ class ProposedTrade(BaseModel):
 class ComplianceVerdict(BaseModel):
     """Output from fiduciary rules and compliance critic checks."""
 
+    model_config = ConfigDict(extra="forbid")
+
     passed: bool
     hard_violations: list[str] = Field(default_factory=list)
     critic_warnings: list[str] = Field(default_factory=list)
@@ -69,16 +79,23 @@ class ComplianceVerdict(BaseModel):
 class ClientProfile(BaseModel):
     """Complete client profile including IPS text, KYC, risk, and holdings."""
 
+    model_config = ConfigDict(extra="forbid")
+
     client_id: str = Field(..., min_length=1)
     name: str = Field(..., min_length=1)
     raw_ips_document: str = Field(..., min_length=1)
     kyc_profile: KYCProfile
     risk_profile: RiskProfile
     current_holdings: list[Holding] = Field(default_factory=list)
+    jurisdiction: Literal["US", "IN"] = "US"
+    linked_accounts: list[Holding] = Field(default_factory=list)
+    pending_purchases: list[dict[str, str]] = Field(default_factory=list)
 
 
 class AuditEntry(BaseModel):
     """Single immutable audit trail record for an agent or workflow action."""
+
+    model_config = ConfigDict(extra="forbid")
 
     timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     client_id: str = Field(..., min_length=1)
