@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "data" / "compliance_rules.md"
 _EMBED_DIM = 128
@@ -63,6 +66,7 @@ class ComplianceRAG:
         self.chunks = self._load_chunks()
         self._collection: Any = None
         self._backend = "keyword"
+        self.last_backend_used: str = "uninitialized"
         self._init_chromadb(persist_directory)
 
     def _load_chunks(self) -> list[str]:
@@ -96,17 +100,22 @@ class ComplianceRAG:
                 )
             self._collection = collection
             self._backend = "chromadb"
-        except Exception:
+        except Exception as exc:
+            logger.warning("ChromaDB unavailable, using keyword fallback: %s", exc)
             self._collection = None
             self._backend = "keyword"
 
     def _keyword_retrieve(self, query: str, top_k: int) -> list[str]:
         query_tokens = set(_tokenize(query))
+        if not query_tokens:
+            return []
         scored: list[tuple[float, int, str]] = []
         for idx, chunk in enumerate(self.chunks):
             chunk_tokens = _tokenize(chunk)
             chunk_set = set(chunk_tokens)
             overlap = len(query_tokens & chunk_set)
+            if overlap == 0:
+                continue
             freq_bonus = sum(chunk_tokens.count(tok) for tok in query_tokens) * 0.1
             scored.append((overlap + freq_bonus, -idx, chunk))
         scored.sort(reverse=True)
@@ -115,20 +124,56 @@ class ComplianceRAG:
     def retrieve_rules(self, query: str, top_k: int = 3) -> list[str]:
         """Retrieve the top-k most relevant compliance rules for a query."""
         if not self.chunks or top_k <= 0:
+            self.last_backend_used = "insufficient_evidence"
+            logger.warning("ComplianceRAG returning empty ruleset (no chunks or top_k <= 0).")
             return []
 
         k = min(top_k, len(self.chunks))
+        query_tokens = set(_tokenize(query))
         if self._collection is not None:
             try:
                 query_emb = _deterministic_embed(query)
                 res = self._collection.query(
                     query_embeddings=[query_emb],
                     n_results=k,
+                    include=["documents", "distances"],
                 )
-                docs = res.get("documents", [[]])[0]
-                if docs:
-                    return list(docs)
-            except Exception:
-                pass
+                docs = list(res.get("documents", [[]])[0] or [])
+                distances = list(res.get("distances", [[]])[0] or [])
+                # Filter out orthogonal / unrelated matches when no semantic overlap exists.
+                relevant_docs = [
+                    doc
+                    for doc, dist in zip(docs, distances)
+                    if dist < 0.90 or bool(query_tokens & set(_tokenize(doc)))
+                ]
+                if relevant_docs:
+                    self.last_backend_used = "chromadb"
+                    logger.info(
+                        "ComplianceRAG answered via backend=chromadb hits=%d",
+                        len(relevant_docs),
+                    )
+                    return relevant_docs
+                self.last_backend_used = "insufficient_evidence"
+                logger.warning(
+                    "ComplianceRAG backend=chromadb found no relevant rules for query=%r",
+                    query,
+                )
+                return []
+            except Exception as exc:
+                logger.warning("ChromaDB query failed, falling back to keyword: %s", exc)
 
-        return self._keyword_retrieve(query, k)
+        keyword_docs = self._keyword_retrieve(query, k)
+        if keyword_docs:
+            self.last_backend_used = "keyword"
+            logger.info(
+                "ComplianceRAG answered via backend=keyword hits=%d",
+                len(keyword_docs),
+            )
+            return keyword_docs
+
+        self.last_backend_used = "insufficient_evidence"
+        logger.warning(
+            "ComplianceRAG backend=keyword found no relevant rules for query=%r",
+            query,
+        )
+        return []

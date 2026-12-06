@@ -131,6 +131,11 @@ def run_compliance_critic_node(
         proposed_trades=proposed_trades,
         post_trade_weights=post_trade_weights,
     )
+    hard_violations = list(layer1_verdict.hard_violations)
+    if state.get("optimization_status") == "no_compliant_rebalance":
+        hard_violations.append(
+            "Optimizer could not find a compliant rebalance within IPS constraints."
+        )
 
     # Step B: Layer-2 Adversarial Red-Team Critique backed by ComplianceRAG
     retriever = rag or ComplianceRAG()
@@ -138,11 +143,18 @@ def run_compliance_critic_node(
         "equity sector over-concentration 35% high expense ratio fee 0.0075 PEP EDD wash-sale",
         top_k=3,
     )
+    rag_backend = getattr(retriever, "last_backend_used", "unknown")
 
     critic_warnings: list[str] = []
     extra_constraints = dict(state.get("extra_constraints") or {})
     blocked_tickers = set(extra_constraints.get("blocked_tickers", []))
-    needs_retry = not layer1_verdict.passed
+    needs_retry = bool(hard_violations)
+
+    if not retrieved_rules:
+        hard_violations.append(
+            "Insufficient evidence: compliance RAG returned no applicable regulatory rules."
+        )
+        needs_retry = True
 
     total_value = sum(
         h.qty * float(prices.get(h.ticker, h.avg_cost)) for h in post_holdings
@@ -204,10 +216,10 @@ def run_compliance_critic_node(
 
     # Combined ComplianceVerdict: hard failures or actionable Layer-2 triggers set passed=False
     # when critic self-correction is needed, while preserving hard_violations vs critic_warnings.
-    combined_passed = layer1_verdict.passed and not needs_retry
+    combined_passed = (len(hard_violations) == 0) and not needs_retry
     verdict = ComplianceVerdict(
         passed=combined_passed,
-        hard_violations=list(layer1_verdict.hard_violations),
+        hard_violations=hard_violations,
         critic_warnings=critic_warnings,
     )
 
@@ -222,6 +234,7 @@ def run_compliance_critic_node(
                 "hard_violations": verdict.hard_violations,
                 "critic_warnings": verdict.critic_warnings,
                 "retrieved_rules_count": len(retrieved_rules),
+                "rag_backend": rag_backend,
                 "extra_constraints": extra_constraints,
             },
             status="PASS" if verdict.passed else "FAIL",

@@ -124,6 +124,7 @@ class WealthState(TypedDict, total=False):
     drift_alert: dict[str, Any]
     tlh_opportunities: list[dict[str, Any]]
     proposed_trades: list[ProposedTrade]
+    optimization_status: str
     current_weights: dict[str, float]
     post_trade_weights: dict[str, float]
     extra_constraints: dict[str, Any]

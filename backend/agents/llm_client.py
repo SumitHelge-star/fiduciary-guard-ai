@@ -1,4 +1,4 @@
-"""Pluggable LLM client supporting GEMINI_API_KEY with deterministic offline mock mode."""
+"""Pluggable LLM client enforcing explicit LLM_MODE without silent fallback."""
 
 from __future__ import annotations
 
@@ -6,21 +6,40 @@ import json
 import os
 import re
 import urllib.request
-from typing import Any
+from typing import Any, Literal
+
+from backend.config.settings import AppSettings
 
 
 class LLMClient:
-    """Lightweight LLM wrapper defaulting to deterministic offline mock mode."""
+    """Lightweight LLM wrapper with explicit LLM_MODE=mock|gemini governance."""
 
     def __init__(
         self,
         api_key: str | None = None,
         model: str = "gemini-2.0-flash",
         force_mock: bool = False,
+        mode: Literal["mock", "gemini"] | None = None,
     ) -> None:
-        self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
+        env_key = os.getenv("GEMINI_API_KEY", "")
+        self.api_key = api_key if api_key is not None else env_key
         self.model = model
-        self.mode = "mock" if (force_mock or not self.api_key.strip()) else "gemini"
+
+        if force_mock or mode == "mock":
+            self.mode: Literal["mock", "gemini"] = "mock"
+        elif mode == "gemini":
+            if not self.api_key.strip():
+                raise RuntimeError(
+                    "LLMClient mode='gemini' requires GEMINI_API_KEY; silent fallback to mock is disabled."
+                )
+            self.mode = "gemini"
+        else:
+            settings = AppSettings(
+                gemini_api_key=self.api_key,
+                llm_mode=os.getenv("LLM_MODE"),
+                app_env=os.getenv("APP_ENV", "dev"),  # type: ignore[arg-type]
+            )
+            self.mode = settings.resolve_llm_mode()
 
     def _call_gemini(self, prompt: str) -> str:
         url = (
@@ -49,21 +68,20 @@ class LLMClient:
     ) -> dict[str, Any]:
         """Extract structured RiskProfile fields from a raw IPS document."""
         if self.mode == "gemini":
-            try:
-                prompt = (
-                    "Extract JSON with keys score (int 1-10), category "
-                    "(Conservative|Moderate|Aggressive), max_equity (float 0-1), "
-                    "min_cash (float 0-1), horizon_yrs (int), tax_bracket (float 0-0.5) "
-                    f"from this IPS:\n\n{raw_ips_document}"
-                )
-                raw = self._call_gemini(prompt)
-                match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-                if match:
-                    parsed = json.loads(match.group(0))
-                    if isinstance(parsed, dict):
-                        return parsed
-            except Exception:
-                pass
+            prompt = (
+                "Extract JSON with keys score (int 1-10), category "
+                "(Conservative|Moderate|Aggressive), max_equity (float 0-1), "
+                "min_cash (float 0-1), horizon_yrs (int), tax_bracket (float 0-0.5) "
+                f"from this IPS:\n\n{raw_ips_document}"
+            )
+            raw = self._call_gemini(prompt)
+            match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+            if not match:
+                raise ValueError("Gemini IPS parser returned non-JSON output")
+            parsed = json.loads(match.group(0))
+            if not isinstance(parsed, dict):
+                raise ValueError("Gemini IPS parser did not return a JSON object")
+            return parsed
 
         return self._deterministic_ips_parse(raw_ips_document, fallback_profile)
 
@@ -137,10 +155,7 @@ class LLMClient:
         }
 
     def generate_text(self, prompt: str, fallback_text: str = "") -> str:
-        """Generate free-form text via Gemini if configured, else return fallback."""
+        """Generate free-form text via Gemini in gemini mode, or return fallback in mock mode."""
         if self.mode == "gemini":
-            try:
-                return self._call_gemini(prompt)
-            except Exception:
-                pass
+            return self._call_gemini(prompt)
         return fallback_text

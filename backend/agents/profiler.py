@@ -1,18 +1,22 @@
-"""Fiduciary Profiler Agent node for IPS and KYC validation."""
+"""Fiduciary Profiler Agent node with strict LLM-to-math Pydantic boundary."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from pydantic import ValidationError
+
 from backend.agents.llm_client import LLMClient
 from backend.models.schemas import AuditEntry, KYCProfile, RiskProfile, WealthState
+
+MAX_LLM_VALIDATION_RETRIES = 3
 
 
 def run_profiler_node(
     state: WealthState,
     llm_client: LLMClient | None = None,
 ) -> dict[str, Any]:
-    """Parse raw IPS and KYC data, validate RiskProfile, and initialize retry_count."""
+    """Parse raw IPS and KYC data, strictly validate RiskProfile with retry on invalid output."""
     client_id = state.get("client_id", "UNKNOWN")
     raw_ips = state.get("raw_ips_document", "")
     raw_kyc = state.get("kyc_profile")
@@ -31,8 +35,22 @@ def run_profiler_node(
         fallback_dict = dict(existing_risk)
 
     client = llm_client or LLMClient()
-    extracted = client.extract_risk_profile(raw_ips, fallback_profile=fallback_dict)
-    risk_profile = RiskProfile.model_validate(extracted)
+    risk_profile: RiskProfile | None = None
+    last_error: Exception | None = None
+
+    for attempt in range(1, MAX_LLM_VALIDATION_RETRIES + 1):
+        try:
+            extracted = client.extract_risk_profile(raw_ips, fallback_profile=fallback_dict)
+            risk_profile = RiskProfile.model_validate(extracted)
+            break
+        except (ValidationError, ValueError, TypeError) as exc:
+            last_error = exc
+
+    if risk_profile is None:
+        raise ValueError(
+            f"LLM IPS extraction failed strict Pydantic validation after "
+            f"{MAX_LLM_VALIDATION_RETRIES} attempts: {last_error}"
+        )
 
     audit_log = list(state.get("audit_log") or [])
     audit_log.append(
