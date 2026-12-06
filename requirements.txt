@@ -1,0 +1,12 @@
+pydantic>=2.0
+pytest
+numpy
+scipy
+pandas
+langgraph
+langchain-core
+fastapi
+uvicorn
+websockets
+chromadb
+yfinance
