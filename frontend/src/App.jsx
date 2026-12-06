@@ -4,6 +4,7 @@ import {
   connectSessionStream,
   fetchAuditLogs,
   fetchClients,
+  fetchHealth,
   runWhatIf,
   startSession,
   submitDecision,
@@ -21,6 +22,7 @@ export default function App() {
   const [selectedClientId, setSelectedClientId] = useState(null);
   const [loadingClients, setLoadingClients] = useState(true);
   const [apiError, setApiError] = useState("");
+  const [llmMode, setLlmMode] = useState(null);
 
   // Live session & pipeline state
   const [isRunning, setIsRunning] = useState(false);
@@ -57,8 +59,14 @@ export default function App() {
     (async () => {
       setLoadingClients(true);
       try {
-        const list = await fetchClients();
+        const [health, list] = await Promise.all([
+          fetchHealth().catch(() => null),
+          fetchClients(),
+        ]);
         if (!active) return;
+        if (health && health.llm_mode) {
+          setLlmMode(health.llm_mode);
+        }
         setClients(list);
         if (list.length > 0) {
           setSelectedClientId(list[0].client_id);
@@ -232,11 +240,26 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-3 text-xs text-slate-500">
+          {llmMode === "mock" ? (
+            <span className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-800">
+              MOCK LLM MODE (Deterministic Offline)
+            </span>
+          ) : llmMode === "gemini" ? (
+            <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-emerald-800">
+              GEMINI LIVE MODE
+            </span>
+          ) : null}
           <span className="hidden sm:inline-block rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px]">
             LangGraph HITL · SciPy SLSQP · Append-Only SQLite
           </span>
         </div>
       </header>
+
+      {llmMode === "mock" ? (
+        <div className="border-b border-amber-200 bg-amber-50/90 px-6 py-2 text-xs text-amber-900">
+          <strong>Deterministic Mock Mode Active:</strong> Running offline without live Gemini API calls (configured via <span className="font-mono">LLM_MODE=mock</span>). All math, tax-loss harvesting, and compliance guardrails remain deterministic.
+        </div>
+      ) : null}
 
       <div className="flex-1 flex flex-col lg:flex-row">
         <ClientSidebar

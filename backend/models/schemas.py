@@ -132,6 +132,7 @@ class WealthState(TypedDict, total=False):
     compliance_verdict: ComplianceVerdict
     retry_count: int
     stress_test_results: dict[str, Any]
+    advisor_id: str
     advisor_approval: str | dict[str, Any] | bool
     advisor_dossier: str
     client_brief_en: str

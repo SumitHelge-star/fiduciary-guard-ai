@@ -13,9 +13,10 @@ from backend.agents.narrator import generate_advisor_dossier, generate_client_br
 from backend.agents.profiler import run_profiler_node
 from backend.agents.sentinel import run_sentinel_node
 from backend.agents.simulator import run_crash_stress_test
-from backend.config.settings import get_compliance_rules
+from backend.config.settings import get_compliance_rules, get_settings
 from backend.data.loader import load_client, load_market_snapshot
 from backend.db.audit_ledger import AuditLedger
+from backend.db.session_store import SessionStore
 from backend.engine.optimizer import (
     OptimizationError,
     _compute_asset_class_weights,
@@ -42,6 +43,7 @@ def _log_to_ledger(
     action: str,
     payload: dict[str, Any],
     status: str,
+    advisor_id: str = "system",
 ) -> None:
     ledger.log_event(
         client_id=client_id,
@@ -49,6 +51,7 @@ def _log_to_ledger(
         action=action,
         payload=payload,
         status=status,
+        advisor_id=advisor_id,
     )
 
 
@@ -347,13 +350,18 @@ def build_hitl_wealth_graph(
     checkpointer: Any = None,
     rag: ComplianceRAG | None = None,
     llm_client: LLMClient | None = None,
+    checkpoint_db_path: str | None = None,
 ):
     """Build HITL-enabled graph pausing before finalize_execution for advisor approval."""
     ledger = audit_ledger or AuditLedger()
     ledger.init_db()
     retriever = rag or ComplianceRAG()
     client_llm = llm_client or LLMClient()
-    saver = checkpointer or MemorySaver()
+    if checkpointer is not None:
+        saver = checkpointer
+    else:
+        db_path = checkpoint_db_path or get_settings().checkpoint_db_path
+        saver = SessionStore(db_path).create_checkpointer()
 
     profiler_node, optimizer_node, compliance_critic_node, human_escalation_node, route_after_critic = (
         _create_shared_nodes(ledger, retriever, client_llm, pass_target="stress_tester")
@@ -419,6 +427,7 @@ def build_hitl_wealth_graph(
 
     def finalize_execution_node(state: WealthState) -> dict[str, Any]:
         client_id = state.get("client_id", "UNKNOWN")
+        advisor_id = str(state.get("advisor_id", "advisor-default"))
         decision = str(state.get("advisor_approval", "PENDING")).upper()
         proposed_trades = list(state.get("proposed_trades") or [])
         audit_log = list(state.get("audit_log") or [])
@@ -436,7 +445,7 @@ def build_hitl_wealth_graph(
             status = "REJECTED"
             executed_count = 0
             dossier = (
-                f"Execution REJECTED by human advisor. "
+                f"Execution REJECTED by human advisor ({advisor_id}). "
                 f"Cancelled {len(proposed_trades)} proposed trades; 0 trades executed."
             )
             client_brief_en = ""
@@ -448,6 +457,7 @@ def build_hitl_wealth_graph(
             action=action,
             payload={
                 "decision": decision,
+                "advisor_id": advisor_id,
                 "executed_trades": executed_count,
                 "proposed_trade_count": len(proposed_trades),
                 "has_advisor_dossier": bool(dossier),
@@ -463,9 +473,11 @@ def build_hitl_wealth_graph(
             action=entry.action,
             payload=entry.payload,
             status=entry.status,
+            advisor_id=advisor_id,
         )
 
         return {
+            "advisor_id": advisor_id,
             "advisor_approval": decision,
             "advisor_dossier": dossier,
             "client_brief_en": client_brief_en,
@@ -514,6 +526,7 @@ def start_hitl_session(
     checkpointer: Any = None,
     client_override: ClientProfile | None = None,
     market_override: dict[str, Any] | None = None,
+    checkpoint_db_path: str | None = None,
 ) -> dict[str, Any]:
     """Run HITL graph until it pauses before finalize_execution."""
     client = client_override or load_client(client_id)
@@ -521,6 +534,7 @@ def start_hitl_session(
     graph = build_hitl_wealth_graph(
         audit_ledger=audit_ledger,
         checkpointer=checkpointer,
+        checkpoint_db_path=checkpoint_db_path,
     )
     config = {"configurable": {"thread_id": thread_id}}
     graph.invoke(_build_initial_state(client, market_snapshot), config=config)
@@ -539,6 +553,7 @@ def resume_hitl_session(
     decision: str,
     graph: Any,
     audit_ledger: AuditLedger | None = None,
+    advisor_id: str = "advisor-default",
 ) -> dict[str, Any]:
     """Update advisor_approval ('APPROVED' or 'REJECTED') and resume to completion."""
     normalized = decision.strip().upper()
@@ -550,6 +565,11 @@ def resume_hitl_session(
     if not snapshot.next:
         prev = snapshot.values.get("advisor_approval", "FINALIZED")
         raise RuntimeError(f"Session '{thread_id}' is already finalized ({prev})")
+
+    if "finalize_execution" not in snapshot.next or snapshot.values.get("advisor_approval") != "PENDING":
+        raise RuntimeError(
+            f"Session '{thread_id}' is not paused at pending HITL interrupt (next={snapshot.next})."
+        )
 
     if normalized == "APPROVED":
         verdict = snapshot.values.get("compliance_verdict")
@@ -565,7 +585,10 @@ def resume_hitl_session(
                     + "; ".join(hard_violations)
                 )
 
-    graph.update_state(config, {"advisor_approval": normalized})
+    graph.update_state(
+        config,
+        {"advisor_approval": normalized, "advisor_id": advisor_id},
+    )
     final_state = dict(graph.invoke(None, config=config))
 
     bound_ledger = getattr(graph, "_audit_ledger", None)
@@ -578,9 +601,11 @@ def resume_hitl_session(
             action="EXECUTION_APPROVED" if normalized == "APPROVED" else "EXECUTION_REJECTED",
             payload={
                 "decision": normalized,
+                "advisor_id": advisor_id,
                 "executed_trades": len(proposed_trades) if normalized == "APPROVED" else 0,
             },
             status=normalized,
+            advisor_id=advisor_id,
         )
 
     return final_state
