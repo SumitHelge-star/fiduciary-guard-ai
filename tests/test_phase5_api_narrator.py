@@ -5,21 +5,31 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.config.settings import get_settings
 from backend.db.audit_ledger import AuditLedger
+from backend.db.session_store import SessionStore
 from backend.graph.workflow import resume_hitl_session, start_hitl_session
-from backend.main import SESSION_REGISTRY, app, get_audit_ledger
+from backend.main import SESSION_REGISTRY, app, get_audit_ledger, get_session_store
 
 
 @pytest.fixture()
 def api_client(tmp_path):
-    """Provide a FastAPI TestClient wired to an isolated temporary AuditLedger."""
+    """Provide an authenticated FastAPI TestClient wired to isolated temp SQLite DBs."""
     temp_ledger = AuditLedger(db_path=tmp_path / "api_audit.db")
     temp_ledger.init_db()
+    temp_store = SessionStore(db_path=tmp_path / "api_sessions.db")
+    temp_store.init_db()
+
     app.state.audit_ledger = temp_ledger
+    app.state.session_store = temp_store
     app.dependency_overrides[get_audit_ledger] = lambda: temp_ledger
+    app.dependency_overrides[get_session_store] = lambda: temp_store
     SESSION_REGISTRY.clear()
 
-    with TestClient(app) as client:
+    api_key = get_settings().fiduciary_api_key
+    with TestClient(
+        app, headers={"X-API-Key": api_key, "X-Advisor-Id": "test-advisor"}
+    ) as client:
         yield client, temp_ledger
 
     app.dependency_overrides.clear()
@@ -88,7 +98,10 @@ class TestFastAPIEndpoints:
 
         health = client.get("/api/health")
         assert health.status_code == 200
-        assert health.json() == {"status": "ok", "service": "FiduciaryGuard AI"}
+        health_json = health.json()
+        assert health_json["status"] == "ok"
+        assert health_json["service"] == "FiduciaryGuard AI"
+        assert health_json["llm_mode"] == "mock"
 
         all_clients = client.get("/api/clients")
         assert all_clients.status_code == 200
@@ -189,7 +202,10 @@ class TestWebSocketStreaming:
         client, _ = api_client
         events: list[dict] = []
 
-        with client.websocket_connect("/ws/sessions/CLIENT_A") as ws:
+        api_key = get_settings().fiduciary_api_key
+        with client.websocket_connect(
+            f"/ws/sessions/CLIENT_A?api_key={api_key}&advisor_id=ws-advisor"
+        ) as ws:
             while True:
                 msg = ws.receive_json()
                 events.append(msg)

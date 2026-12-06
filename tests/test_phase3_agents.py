@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from backend.data.loader import load_client, load_market_snapshot
+from backend.data.loader import load_market_snapshot
 from backend.db.audit_ledger import AuditLedger
 from backend.graph.workflow import run_advisory_pipeline
 from backend.models.schemas import ClientProfile, Holding, KYCProfile, RiskProfile

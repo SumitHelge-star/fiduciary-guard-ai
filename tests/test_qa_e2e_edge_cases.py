@@ -8,25 +8,35 @@ from datetime import date, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.config.settings import get_settings
 from backend.data.loader import load_client, load_market_snapshot
 from backend.db.audit_ledger import AuditLedger
+from backend.db.session_store import SessionStore
 from backend.engine.optimizer import optimize_portfolio
 from backend.engine.tax_harvesting import find_tlh_opportunities
 from backend.graph.workflow import run_advisory_pipeline
-from backend.main import SESSION_REGISTRY, app, get_audit_ledger
+from backend.main import SESSION_REGISTRY, app, get_audit_ledger, get_session_store
 from backend.models.schemas import ClientProfile, Holding, KYCProfile, RiskProfile
 
 
 @pytest.fixture()
 def qa_client(tmp_path):
-    """Isolated FastAPI TestClient backed by a temporary SQLite AuditLedger."""
+    """Isolated authenticated FastAPI TestClient backed by temporary SQLite DBs."""
     temp_ledger = AuditLedger(db_path=tmp_path / "qa_audit.db")
     temp_ledger.init_db()
+    temp_store = SessionStore(db_path=tmp_path / "qa_sessions.db")
+    temp_store.init_db()
+
     app.state.audit_ledger = temp_ledger
+    app.state.session_store = temp_store
     app.dependency_overrides[get_audit_ledger] = lambda: temp_ledger
+    app.dependency_overrides[get_session_store] = lambda: temp_store
     SESSION_REGISTRY.clear()
 
-    with TestClient(app) as client:
+    api_key = get_settings().fiduciary_api_key
+    with TestClient(
+        app, headers={"X-API-Key": api_key, "X-Advisor-Id": "qa-advisor"}
+    ) as client:
         yield client, temp_ledger
 
     app.dependency_overrides.clear()
@@ -186,10 +196,6 @@ class TestComplianceAndSelfCorrectionBounds:
     """Verify PEP EDD unbypassability and retry_count <= 3 termination under impossible constraints."""
 
     def test_impossible_critic_constraint_terminates_at_retry_limit(self, tmp_path) -> None:
-        market = load_market_snapshot()
-        # High-fee bond proxy + high-fee holding where fallback BND is blocked -> impossible to fix
-        # Wait: make a single holding with expense_ratio > 0.0075 AND put all fallback bond/equity tickers
-        # at blocked_tickers except a high-fee ticker by constructing a custom market without fallbacks.
         minimal_market = {
             "as_of": "2026-12-06T09:00:00Z",
             "prices": {"HFEE": 100.0, "CASH": 1.0},
@@ -249,7 +255,10 @@ class TestAPIAndWhatIfEdgeCases:
         client, _ = qa_client
         resp = client.get("/api/health", headers={"Origin": "http://localhost:5173"})
         assert resp.status_code == 200
-        assert resp.json() == {"status": "ok", "service": "FiduciaryGuard AI"}
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["service"] == "FiduciaryGuard AI"
+        assert body["llm_mode"] == "mock"
         assert resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
 
     def test_unknown_ids_return_404(self, qa_client) -> None:
@@ -379,7 +388,10 @@ class TestFullE2ELifecyclesAllDemoClients:
     def test_full_e2e_client_c_wash_sale_self_correction_and_ws(self, qa_client) -> None:
         client, _ = qa_client
         events: list[dict] = []
-        with client.websocket_connect("/ws/sessions/CLIENT_C") as ws:
+        api_key = get_settings().fiduciary_api_key
+        with client.websocket_connect(
+            f"/ws/sessions/CLIENT_C?api_key={api_key}&advisor_id=qa-ws"
+        ) as ws:
             while True:
                 msg = ws.receive_json()
                 events.append(msg)
@@ -413,7 +425,10 @@ class TestFullE2ELifecyclesAllDemoClients:
 
     def test_websocket_unknown_client_closes_gracefully(self, qa_client) -> None:
         client, _ = qa_client
-        with client.websocket_connect("/ws/sessions/UNKNOWN_CLIENT") as ws:
+        api_key = get_settings().fiduciary_api_key
+        with client.websocket_connect(
+            f"/ws/sessions/UNKNOWN_CLIENT?api_key={api_key}"
+        ) as ws:
             msg = ws.receive_json()
             assert msg["stage"] == "error"
             assert msg["status"] == "NOT_FOUND"
