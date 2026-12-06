@@ -1,0 +1,44 @@
+suitability:
+  conservative_max_equity: 0.20
+  moderate_equity_range: [0.40, 0.60]
+  aggressive_equity_range: [0.75, 0.90]
+  default_min_cash: 0.05
+
+concentration:
+  max_sector_weight: 0.35
+
+fees:
+  max_expense_ratio: 0.0075
+
+tax_harvesting:
+  us_wash_sale_window_days: 30
+  min_trade_usd: 50.0
+  tx_cost_bps: 5.0
+
+workflow:
+  max_critic_retries: 3
+  drift_threshold: 0.03
+
+prohibited:
+  banned_speculative_tickers:
+    - BITO
+    - IBIT
+    - FBTC
+    - GBTC
+    - ARKB
+    - BITB
+    - ETHE
+    - ETHA
+    - BTC
+    - ETH
+    - SOL
+    - DOGE
+  banned_asset_classes:
+    - Crypto
+
+substantially_identical_groups:
+  - [SPY, VOO, IVV]
+  - [VTI, ITOT, SCHB]
+  - [QQQ, QQQM]
+  - [AGG, SCHZ]
+  - [GLD, GLDM]

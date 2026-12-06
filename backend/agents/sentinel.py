@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from backend.config.settings import get_compliance_rules
 from backend.engine.optimizer import _compute_asset_class_weights
 from backend.models.schemas import (
     AuditEntry,
@@ -18,19 +19,11 @@ from backend.models.schemas import (
 def evaluate_drift_and_news(
     client: ClientProfile,
     market_snapshot: dict[str, Any],
-    drift_threshold: float = 0.03,
+    drift_threshold: float | None = None,
 ) -> dict[str, Any]:
-    """Evaluate portfolio allocation drift, policy breaches, and impacted macro news.
-
-    Args:
-        client: Client profile with IPS constraints and current holdings.
-        market_snapshot: Market prices and macro news headlines.
-        drift_threshold: Allocation drift threshold triggering a rebalance alert.
-
-    Returns:
-        Structured ``drift_alert`` dictionary with ``triggered``, ``urgency``,
-        ``equity_drift``, ``reasons``, and ``impacted_news``.
-    """
+    """Evaluate portfolio allocation drift, policy breaches, and impacted macro news."""
+    if drift_threshold is None:
+        drift_threshold = get_compliance_rules().workflow.drift_threshold
     prices: dict[str, float] = market_snapshot.get("prices", {})
     current_weights, total_value = _compute_asset_class_weights(
         client.current_holdings, prices

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
+from backend.config.settings import get_compliance_rules
 from backend.engine.guardrails import evaluate_hard_guardrails
 from backend.engine.optimizer import ASSET_CLASSES, _resolve_ticker_meta
 from backend.models.schemas import (
@@ -19,8 +20,9 @@ from backend.models.schemas import (
 )
 from backend.rag.compliance_rag import ComplianceRAG
 
-MAX_SECTOR_WEIGHT = 0.35
-MAX_EXPENSE_RATIO = 0.0075
+_RULES = get_compliance_rules()
+MAX_SECTOR_WEIGHT = _RULES.concentration.max_sector_weight
+MAX_EXPENSE_RATIO = _RULES.fees.max_expense_ratio
 
 
 def _reconstruct_post_trade_holdings(

@@ -2,23 +2,11 @@
 
 from __future__ import annotations
 
+from backend.config.settings import get_compliance_rules
 from backend.models.schemas import ClientProfile, ComplianceVerdict, ProposedTrade
 
 BANNED_SPECULATIVE_TICKERS = frozenset(
-    {
-        "BITO",
-        "IBIT",
-        "FBTC",
-        "GBTC",
-        "ARKB",
-        "BITB",
-        "ETHE",
-        "ETHA",
-        "BTC",
-        "ETH",
-        "SOL",
-        "DOGE",
-    }
+    get_compliance_rules().prohibited.banned_speculative_tickers
 )
 
 
