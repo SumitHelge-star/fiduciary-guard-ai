@@ -124,9 +124,16 @@ export default function ComplianceAndStress({ complianceVerdict, stressTestResul
                   className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 flex flex-col justify-between"
                 >
                   <div>
-                    <p className="text-[11px] font-mono font-semibold text-slate-500">
-                      {key}
-                    </p>
+                    <div className="flex items-center justify-between gap-1">
+                      <p className="text-[11px] font-mono font-semibold text-slate-500">
+                        {key}
+                      </p>
+                      {metrics.data_status === "proxy/unknown" ? (
+                        <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-mono text-amber-800">
+                          proxy/unknown
+                        </span>
+                      ) : null}
+                    </div>
                     <p className="text-xs font-semibold text-slate-900 mt-0.5">
                       {SCENARIO_LABELS[key] || key}
                     </p>

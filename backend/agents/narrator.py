@@ -5,12 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from backend.agents.llm_client import LLMClient
-from backend.models.schemas import (
-    ComplianceVerdict,
-    ProposedTrade,
-    RiskProfile,
-    WealthState,
-)
+from backend.models.schemas import WealthState
 
 
 def _as_dict(obj: Any) -> dict[str, Any]:

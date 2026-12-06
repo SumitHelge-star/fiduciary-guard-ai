@@ -17,7 +17,6 @@ CRASH_SCENARIOS: dict[str, dict[str, float]] = {
         "Bond": 0.05,
         "Gold": 0.04,
         "Cash": 0.00,
-        "Crypto": -0.70,
     },
     "2020_COVID": {
         "Equity": -0.34,
@@ -35,26 +34,71 @@ CRASH_SCENARIOS: dict[str, dict[str, float]] = {
     },
 }
 
+# Documented proxies when an asset class lacks direct historical series for a crisis.
+DOCUMENTED_PROXY_SHOCKS: dict[str, dict[str, tuple[str, float]]] = {
+    "2008_GFC": {
+        "Crypto": ("High-Beta Speculative Tech Proxy (no 2008 Crypto series)", -0.70),
+    },
+    "2020_COVID": {},
+    "2022_INFLATION": {},
+}
+
+
+def _resolve_scenario_shock(
+    scenario_name: str,
+    asset_class: str,
+    shock_map: dict[str, float],
+) -> tuple[float, dict[str, Any] | None]:
+    """Return scenario shock multiplier and optional proxy/unknown metadata."""
+    if asset_class in shock_map:
+        return float(shock_map[asset_class]), None
+
+    scenario_proxies = DOCUMENTED_PROXY_SHOCKS.get(scenario_name, {})
+    if asset_class in scenario_proxies:
+        proxy_name, mult = scenario_proxies[asset_class]
+        return float(mult), {
+            "status": "proxy/unknown",
+            "proxy_used": proxy_name,
+            "shock_applied": float(mult),
+        }
+
+    # Unknown asset class without historical data: conservatively proxy using Equity drawdown.
+    equity_proxy = float(shock_map["Equity"])
+    return equity_proxy, {
+        "status": "proxy/unknown",
+        "proxy_used": f"Broad Equity Proxy ({scenario_name} Equity shock)",
+        "shock_applied": equity_proxy,
+    }
+
 
 def run_crash_stress_test(
     current_weights: dict[str, float],
     proposed_weights: dict[str, float],
     portfolio_value: float,
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, Any]]:
     """Simulate 2008 GFC, 2020 COVID, and 2022 Inflation shocks on current vs. proposed weights."""
-    results: dict[str, dict[str, float]] = {}
+    results: dict[str, dict[str, Any]] = {}
+    all_classes = sorted(
+        set(current_weights.keys()) | set(proposed_weights.keys()) | set(ASSET_CLASSES)
+    )
 
     for scenario_name, shock_map in CRASH_SCENARIOS.items():
-        current_return = sum(
-            float(current_weights.get(cls, 0.0)) * mult
-            for cls, mult in shock_map.items()
-        )
-        proposed_return = sum(
-            float(proposed_weights.get(cls, 0.0)) * mult
-            for cls, mult in shock_map.items()
-        )
+        current_return = 0.0
+        proposed_return = 0.0
+        flagged_assets: dict[str, dict[str, Any]] = {}
 
-        # Drawdown percentages are positive magnitudes for losses (negative if net gain).
+        for cls in all_classes:
+            cur_w = float(current_weights.get(cls, 0.0))
+            prop_w = float(proposed_weights.get(cls, 0.0))
+            if cur_w <= 1e-8 and prop_w <= 1e-8:
+                continue
+
+            mult, flag_meta = _resolve_scenario_shock(scenario_name, cls, shock_map)
+            current_return += cur_w * mult
+            proposed_return += prop_w * mult
+            if flag_meta is not None:
+                flagged_assets[cls] = flag_meta
+
         current_drawdown_pct = round(-current_return * 100.0, 2)
         proposed_drawdown_pct = round(-proposed_return * 100.0, 2)
         current_loss_usd = round(-current_return * portfolio_value, 2)
@@ -67,6 +111,8 @@ def run_crash_stress_test(
             "current_loss_usd": current_loss_usd,
             "proposed_loss_usd": proposed_loss_usd,
             "risk_reduction_usd": risk_reduction_usd,
+            "data_status": "proxy/unknown" if flagged_assets else "historical",
+            "flagged_assets": flagged_assets,
         }
 
     return results
@@ -96,7 +142,9 @@ def run_what_if_simulation(
     if swap_ticker is not None:
         old_ticker, new_ticker = swap_ticker
         if old_ticker not in prices or new_ticker not in prices:
-            raise ValueError(f"Both swap tickers ({old_ticker}, {new_ticker}) must exist in market prices")
+            raise ValueError(
+                f"Both swap tickers ({old_ticker}, {new_ticker}) must exist in market prices"
+            )
 
         old_price = float(prices[old_ticker])
         new_price = float(prices[new_ticker])

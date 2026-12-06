@@ -7,7 +7,7 @@ import logging
 import math
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ class ComplianceRAG:
             )
             if collection.count() == 0 and self.chunks:
                 ids = [f"rule_{i + 1}" for i in range(len(self.chunks))]
-                embeddings = [_deterministic_embed(c) for c in self.chunks]
+                embeddings: list[Sequence[float]] = [_deterministic_embed(c) for c in self.chunks]
                 collection.add(
                     ids=ids,
                     documents=self.chunks,
